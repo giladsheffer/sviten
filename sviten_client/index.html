@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sviten Web Client</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 20px; background: #0f172a; color: #e2e8f0; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    input, button, select { padding: 8px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #e2e8f0; }
+    button { cursor: pointer; }
+    .panel { border: 1px solid #334155; border-radius: 8px; padding: 12px; margin-bottom: 12px; background: #111827; }
+    #log { white-space: pre-wrap; background: #020617; padding: 10px; border-radius: 6px; min-height: 100px; }
+    code { color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <h1>Sviten Web Client</h1>
+
+  <div class="panel">
+    <div class="row">
+      <input id="apiBase" value="" placeholder="API base (empty = same origin)" style="min-width: 320px;" />
+      <input id="playerId" value="p1" placeholder="player id" />
+    </div>
+    <div class="row">
+      <button id="createTableBtn">Create table (manager)</button>
+      <input id="tableId" placeholder="table id" style="min-width: 420px;" />
+      <button id="joinTableBtn">Join table</button>
+      <button id="connectWsBtn">Connect WS</button>
+    </div>
+    <div class="row">
+      <input id="stack" type="number" value="200" placeholder="stack" />
+      <input id="sb" type="number" value="5" placeholder="sb" />
+      <input id="bb" type="number" value="10" placeholder="bb" />
+      <input id="seed" type="number" placeholder="seed (optional)" />
+      <button id="startBtn">Start hand</button>
+      <button id="refreshStateBtn">Refresh state</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>Action</h3>
+    <div class="row">
+      <select id="action">
+        <option value="check">check</option>
+        <option value="call">call</option>
+        <option value="fold">fold</option>
+        <option value="bet">bet</option>
+        <option value="raise">raise</option>
+        <option value="draw">draw</option>
+      </select>
+      <input id="amount" type="number" value="0" placeholder="amount for bet/raise target" />
+      <input id="discardIndices" placeholder="draw indices e.g. 0,2,4" />
+      <button id="sendActionBtn">Send action</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>State (player-filtered)</h3>
+    <div id="stateBox"><code>No state yet.</code></div>
+  </div>
+
+  <div class="panel">
+    <h3>Log</h3>
+    <div id="log"></div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const log = (msg) => {
+      const box = $("log");
+      box.textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+      box.scrollTop = box.scrollHeight;
+    };
+
+    let ws = null;
+    let latestState = null;
+
+    function apiBase() {
+      const raw = $("apiBase").value.trim();
+      return raw || window.location.origin;
+    }
+
+    function currentPlayer() {
+      return $("playerId").value.trim();
+    }
+
+    function currentTable() {
+      return $("tableId").value.trim();
+    }
+
+    function setState(state) {
+      latestState = state;
+      $("stateBox").innerHTML = `<pre>${JSON.stringify(state, null, 2)}</pre>`;
+    }
+
+    async function post(path, body) {
+      const res = await fetch(`${apiBase()}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+      return data;
+    }
+
+    async function get(path) {
+      const res = await fetch(`${apiBase()}${path}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+      return data;
+    }
+
+    $("createTableBtn").onclick = async () => {
+      try {
+        const data = await post("/tables", { manager_id: currentPlayer() });
+        $("tableId").value = data.table_id;
+        log(`Table created: ${data.table_id}`);
+      } catch (e) {
+        log(`Create failed: ${e.message}`);
+      }
+    };
+
+    $("joinTableBtn").onclick = async () => {
+      try {
+        const data = await post(`/tables/${currentTable()}/join`, { player_id: currentPlayer() });
+        log(`Joined table. Players: ${data.players.join(", ")}`);
+      } catch (e) {
+        log(`Join failed: ${e.message}`);
+      }
+    };
+
+    $("startBtn").onclick = async () => {
+      try {
+        const seedValue = $("seed").value.trim();
+        const body = {
+          requested_by: currentPlayer(),
+          starting_stack: Number($("stack").value),
+          small_blind: Number($("sb").value),
+          big_blind: Number($("bb").value),
+        };
+        if (seedValue !== "") body.seed = Number(seedValue);
+        const data = await post(`/tables/${currentTable()}/start`, body);
+        log(`Hand started. Seed=${data.seed}, phase=${data.phase}`);
+      } catch (e) {
+        log(`Start failed: ${e.message}`);
+      }
+    };
+
+    $("refreshStateBtn").onclick = async () => {
+      try {
+        const data = await get(`/tables/${currentTable()}/state?player_id=${encodeURIComponent(currentPlayer())}`);
+        setState(data.state);
+        log("State refreshed.");
+      } catch (e) {
+        log(`Refresh failed: ${e.message}`);
+      }
+    };
+
+    $("sendActionBtn").onclick = async () => {
+      try {
+        const action = $("action").value;
+        const body = {
+          player_id: currentPlayer(),
+          action,
+          amount: Number($("amount").value || 0),
+        };
+        if (action === "draw") {
+          const raw = $("discardIndices").value.trim();
+          body.discard_indices = raw ? raw.split(",").map((x) => Number(x.trim())).filter((x) => !Number.isNaN(x)) : [];
+        }
+        const data = await post(`/tables/${currentTable()}/action`, body);
+        log(`Action accepted. phase=${data.phase}, current_turn=${data.current_turn}`);
+      } catch (e) {
+        log(`Action failed: ${e.message}`);
+      }
+    };
+
+    $("connectWsBtn").onclick = () => {
+      if (ws) ws.close();
+      const base = apiBase().replace(/^http/, "ws");
+      const url = `${base}/ws/tables/${currentTable()}?player_id=${encodeURIComponent(currentPlayer())}`;
+      ws = new WebSocket(url);
+      ws.onopen = () => log("WebSocket connected.");
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "state_update") {
+          setState(msg.state);
+          log("Live state update received.");
+        } else {
+          log(`WS: ${JSON.stringify(msg)}`);
+        }
+      };
+      ws.onclose = () => log("WebSocket disconnected.");
+      ws.onerror = () => log("WebSocket error.");
+    };
+  </script>
+</body>
+</html>
